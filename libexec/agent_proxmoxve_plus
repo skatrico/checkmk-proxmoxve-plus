@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+
+import argparse
+import json
+import os
+import sys
+import time
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+import requests
+import urllib3
+
+try:
+    from cmk.password_store.v1_unstable import parser_add_secret_option, resolve_secret_option
+except ImportError:
+    parser_add_secret_option = None
+    resolve_secret_option = None
+
+AGENT = "proxmoxve_plus"
+ALL_SECTIONS = ("guests", "disks", "snapshots", "guest_agent", "inventory", "guest_config")
+
+CACHE_TTL = {
+    "disks": 1800,
+    "snapshots": 900,
+    "agent": 300,
+    "config": 1800,
+    "inventory": 3600,
+}
+
+
+def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="agent_proxmoxve_plus", description="Checkmk special agent: Proxmox VE Plus")
+    parser.add_argument("--user", required=True, help="Proxmox user incl. realm, e.g. monitoring@pve")
+    if parser_add_secret_option is not None:
+        parser_add_secret_option(parser, long="--password", help="Password in clear text (manual testing only)", required=True)
+    else:
+        parser.add_argument("--password", required=True, help="Password")
+    parser.add_argument("--port", type=int, default=8006)
+    parser.add_argument("--timeout", type=int, default=30, help="Timeout per API request in seconds")
+    parser.add_argument("--no-cert-check", action="store_true", help="Do not verify the SSL certificate")
+    parser.add_argument(
+        "--sections",
+        default=",".join(ALL_SECTIONS),
+        help=f"Comma separated sections: {','.join(ALL_SECTIONS)}",
+    )
+    parser.add_argument("--templates", action="store_true", help="Create state services for templates too")
+    parser.add_argument("--display-mode", choices=["ID", "NAME"], default="ID")
+    parser.add_argument(
+        "--hostname",
+        default="",
+        help="Checkmk host name, used to find the own node",
+    )
+    parser.add_argument("--debug", action="store_true", help="Show full tracebacks")
+    parser.add_argument("address", help="IP address or DNS name of the Proxmox API")
+    return parser.parse_args(argv)
+
+
+class Cache:
+
+    def __init__(self, host: str) -> None:
+        base = os.getenv("SERVER_SIDE_PROGRAM_STORAGE_PATH") or (
+            os.getenv("OMD_ROOT") and os.path.join(os.environ["OMD_ROOT"], "tmp", "check_mk")
+        )
+        safe_host = "".join(c if c.isalnum() or c in "-_." else "_" for c in host) or "default"
+        self._path = Path(base, AGENT, f"{safe_host}.json") if base else None
+        try:
+            self._data: dict[str, Any] = json.loads(self._path.read_text()) if self._path else {}
+        except (OSError, ValueError):
+            self._data = {}
+        self._dirty = False
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, key: str, ttl: int, fetch: Callable[[], Any]) -> Any:
+        now = time.time()
+        entry = self._data.get(key)
+        if entry and now - entry.get("ts", 0) < ttl:
+            self.hits += 1
+            return entry["value"]
+        self.misses += 1
+        value = fetch()
+        self._data[key] = {"ts": now, "value": value}
+        self._dirty = True
+        return value
+
+    def prune(self, max_age: int) -> None:
+        now = time.time()
+        for key in [k for k, v in self._data.items() if now - v.get("ts", 0) > max_age]:
+            del self._data[key]
+            self._dirty = True
+
+    def save(self) -> str | None:
+        if not self._dirty or self._path is None:
+            return None
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._data))
+            tmp.replace(self._path)
+        except OSError as exc:
+            return f"cache could not be written to {self._path}: {exc}"
+        return None
+
+
+class ApiError(Exception):
+    def __init__(self, path: str, status: int, message: str) -> None:
+        super().__init__(f"GET {path}: HTTP {status} {message}")
+        self.status = status
+
+
+class ProxmoxApi:
+    def __init__(self, address: str, port: int, user: str, password: str, timeout: int, verify: bool) -> None:
+        host = f"[{address}]" if ":" in address and not address.startswith("[") else address
+        self._base = f"https://{host}:{port}/api2/json"
+        self._timeout = timeout
+        self.calls = 1
+        # passed per request: requests ignores session.verify when REQUESTS_CA_BUNDLE is set
+        self._verify = verify
+        self._session = requests.Session()
+        response = self._session.post(
+            f"{self._base}/access/ticket",
+            data={"username": user, "password": password},
+            timeout=timeout,
+            verify=verify,
+        )
+        if response.status_code != 200:
+            raise ApiError("/access/ticket", response.status_code, "login failed")
+        self._session.cookies.set("PVEAuthCookie", response.json()["data"]["ticket"])
+
+    def get(self, path: str) -> Any:
+        self.calls += 1
+        response = self._session.get(f"{self._base}{path}", timeout=self._timeout, verify=self._verify)
+        if response.status_code != 200:
+            try:
+                message = response.json().get("message") or response.reason
+            except ValueError:
+                message = response.reason
+            raise ApiError(path, response.status_code, str(message).strip())
+        return response.json().get("data")
+
+    def close(self) -> None:
+        self._session.close()
+
+
+def node_piggyback_host(hostname: str, node: str, all_nodes: Sequence[str]) -> str:
+
+    def matches(n: str) -> bool:
+        return hostname == n or hostname.startswith(n + ".")
+
+    if matches(node):
+        return ""
+    if not any(matches(n) for n in all_nodes) and len(all_nodes) == 1:
+        return ""
+    return node
+
+
+def guest_item(guest: dict[str, Any], display_mode: str) -> str:
+    if display_mode == "NAME" and guest.get("name"):
+        return str(guest["name"]).split(".")[0].upper()
+    return str(guest["vmid"])
+
+
+def agent_enabled(agent_option: Any) -> bool:
+    if agent_option is None:
+        return False
+    for part in str(agent_option).split(","):
+        key, _, value = part.partition("=")
+        if not value:
+            return key.strip() == "1"
+        if key.strip() == "enabled":
+            return value.strip() == "1"
+    return False
+
+
+def parse_property_string(value: Any, default_key: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for part in str(value).split(","):
+        key, sep, val = part.partition("=")
+        if sep:
+            result[key.strip()] = val.strip()
+        elif part.strip():
+            result[default_key] = part.strip()
+    return result
+
+
+def parse_size(value: str | None) -> int | None:
+    if not value:
+        return None
+    units = {"K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
+    v = value.strip().removesuffix("iB")
+    try:
+        if v and v[-1] in units:
+            return int(float(v[:-1]) * units[v[-1]])
+        return int(float(v))
+    except ValueError:
+        return None
+
+
+def as_bool(value: Any) -> bool | None:
+    return None if value is None else str(value).strip() in ("1", "true", "on", "yes")
+
+
+QEMU_DISK_PREFIXES = ("ide", "sata", "scsi", "virtio", "efidisk", "tpmstate")
+QEMU_NIC_MODELS = ("e1000", "e1000-82540em", "e1000-82544gc", "e1000-82545em", "e1000e", "i82551",
+                   "i82557b", "i82559er", "ne2k_isa", "ne2k_pci", "pcnet", "rtl8139", "virtio", "vmxnet3")
+
+
+def _num(value: Any, kind: type = int) -> Any:
+    try:
+        return None if value is None else kind(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def normalize_config(guest: dict[str, Any], config: dict[str, Any], shared_storages: dict[str, bool]) -> dict[str, Any]:
+    is_qemu = guest["type"] == "qemu"
+    disks: list[dict[str, Any]] = []
+    nets: list[dict[str, Any]] = []
+
+    for key in sorted(config):
+        base = key.rstrip("0123456789")
+        if key == "rootfs" or (not is_qemu and base == "mp") or (is_qemu and base in QEMU_DISK_PREFIXES and key != base):
+            d = parse_property_string(config[key], "volume" if not is_qemu else "file")
+            volume = d.get("volume") or d.get("file") or ""
+            if is_qemu and (d.get("media") == "cdrom" or volume == "none"):
+                continue
+            storage = volume.split(":", 1)[0] if ":" in volume else None
+            disks.append(
+                {
+                    "device": key,
+                    "storage": storage,
+                    "volume": volume,
+                    "size": parse_size(d.get("size")),
+                    "mountpoint": "/" if key == "rootfs" else d.get("mp"),
+                    "readonly": as_bool(d.get("ro")),
+                    "replicate": as_bool(d.get("replicate", "1")),
+                    "backup": as_bool(d.get("backup")) if key != "rootfs" else True,
+                    "shared_storage": shared_storages.get(storage) if storage else None,
+                }
+            )
+        elif base == "net" and key != base:
+            n = parse_property_string(config[key], "model")
+            model = (n.get("model") or next((m for m in QEMU_NIC_MODELS if m in n), None)) if is_qemu else None
+            nets.append(
+                {
+                    "interface": key,
+                    "name": n.get("name"),
+                    "model": model,
+                    "mac": n.get("macaddr") or (n.get(model) if model else None) or n.get("hwaddr"),
+                    "bridge": n.get("bridge"),
+                    "vlan": n.get("tag"),
+                    "ip": n.get("ip"),
+                    "gateway": n.get("gw"),
+                    "ip6": n.get("ip6"),
+                    "gateway6": n.get("gw6"),
+                    "firewall": as_bool(n.get("firewall")),
+                    "rate_mbps": n.get("rate"),
+                    "link_down": bool(as_bool(n.get("link_down"))),
+                }
+            )
+
+    memory = parse_property_string(config["memory"], "current").get("current") if "memory" in config else None
+    return {
+        "vmid": guest["vmid"],
+        "name": guest.get("name"),
+        "type": guest["type"],
+        "node": guest["node"],
+        "ha_state": guest.get("hastate"),
+        "cores": _num(config.get("cores")),
+        "sockets": _num(config.get("sockets", 1)) if is_qemu else None,
+        "vcpus": _num(config.get("vcpus")) if is_qemu else None,
+        "cpu_type": parse_property_string(config["cpu"], "cputype").get("cputype") if is_qemu and "cpu" in config else None,
+        "cpulimit": _num(config.get("cpulimit"), float),
+        "cpuunits": _num(config.get("cpuunits")),
+        "memory_mb": int(memory) if memory else 512,
+        "swap_mb": (int(config.get("swap", 512)) if not is_qemu else None),
+        "balloon_mb": _num(config.get("balloon")) if is_qemu else None,
+        "ostype": config.get("ostype"),
+        "arch": config.get("arch") if not is_qemu else None,
+        "bios": config.get("bios", "seabios") if is_qemu else None,
+        "machine": config.get("machine") if is_qemu else None,
+        "unprivileged": bool(as_bool(config.get("unprivileged"))) if not is_qemu else None,
+        "features": config.get("features") if not is_qemu else None,
+        "agent_enabled": agent_enabled(config.get("agent")) if is_qemu else None,
+        "onboot": bool(as_bool(config.get("onboot"))),
+        "startup": config.get("startup"),
+        "protection": bool(as_bool(config.get("protection"))),
+        "tags": config.get("tags"),
+        "hookscript": config.get("hookscript"),
+        "hostname": config.get("hostname") if not is_qemu else None,
+        "nameserver": config.get("nameserver"),
+        "searchdomain": config.get("searchdomain"),
+        "disks": disks,
+        "networks": nets,
+    }
+
+
+def write_section(name: str, content: Any) -> None:
+    sys.stdout.write(f"<<<{name}:sep(0)>>>\n{json.dumps(content)}\n")
+
+
+def collect_disks(api: ProxmoxApi, cache: Cache, node: str) -> list[dict[str, Any]]:
+    disks = cache.get(f"disks/{node}", CACHE_TTL["disks"], lambda: api.get(f"/nodes/{node}/disks/list"))
+    return [
+        {
+            "devpath": d.get("devpath"),
+            "serial": d.get("serial") or d.get("devpath"),
+            "model": d.get("model"),
+            "type": d.get("type", "unknown"),
+            "size": d.get("size"),
+            "health": d.get("health", "UNKNOWN"),
+            "wearout": d.get("wearout"),
+        }
+        for d in disks or []
+    ]
+
+
+def collect_snapshots(api: ProxmoxApi, cache: Cache, guests: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    result = []
+    for g in guests:
+        path = f"/nodes/{g['node']}/{g['type']}/{g['vmid']}/snapshot"
+        snaps = cache.get(f"snap/{g['type']}/{g['vmid']}/{g['node']}", CACHE_TTL["snapshots"], lambda p=path: api.get(p))
+        real = [s for s in snaps or [] if s.get("name") != "current"]
+        result.append(
+            {
+                "vmid": g["vmid"],
+                "name": g.get("name"),
+                "type": g["type"],
+                "count": len(real),
+                "latest": max((s.get("snaptime", 0) for s in real), default=0),
+            }
+        )
+    return result
+
+
+def get_config(api: ProxmoxApi, cache: Cache, guest: dict[str, Any]) -> dict[str, Any]:
+    node, vmid, kind = guest["node"], guest["vmid"], guest["type"]
+    return cache.get(
+        f"config/{kind}/{vmid}/{node}",
+        CACHE_TTL["config"],
+        lambda: api.get(f"/nodes/{node}/{kind}/{vmid}/config") or {},
+    )
+
+
+def collect_guest_agent(api: ProxmoxApi, cache: Cache, guest: dict[str, Any]) -> dict[str, Any]:
+    node, vmid = guest["node"], guest["vmid"]
+    config = get_config(api, cache, guest)
+
+    def fetch() -> dict[str, Any]:
+        info: dict[str, Any] = {"configured": agent_enabled(config.get("agent")), "running": False, "version": None, "error": None}
+        if info["configured"]:
+            try:
+                data = api.get(f"/nodes/{node}/qemu/{vmid}/agent/info") or {}
+                info["running"] = True
+                info["version"] = (data.get("result") or {}).get("version")
+            except ApiError as exc:
+                info["error"] = str(exc)
+        return info
+
+    return cache.get(f"agent/{vmid}/{node}", CACHE_TTL["agent"], fetch)
+
+
+def collect_inventory(api: ProxmoxApi, cache: Cache, node: str) -> dict[str, Any]:
+    def fetch() -> dict[str, Any]:
+        status = api.get(f"/nodes/{node}/status") or {}
+        version = api.get(f"/nodes/{node}/version") or {}
+        network = api.get(f"/nodes/{node}/network") or []
+        cpu = status.get("cpuinfo", {})
+        kernel = status.get("current-kernel", {})
+        return {
+            "cpu_model": cpu.get("model"),
+            "cpu_mhz": float(cpu.get("mhz") or 0),
+            "cpu_cores": cpu.get("cores"),
+            "cpu_sockets": cpu.get("sockets"),
+            "cpu_threads": cpu.get("cpus"),
+            "memory_total": (status.get("memory") or {}).get("total"),
+            "kernel_release": kernel.get("release"),
+            "kernel_machine": kernel.get("machine"),
+            "pve_version": version.get("version"),
+            "pve_release": version.get("release"),
+            "interfaces": [
+                {
+                    "name": i.get("iface"),
+                    "type": i.get("type"),
+                    "address": i.get("address"),
+                    "netmask": i.get("netmask"),
+                    "gateway": i.get("gateway"),
+                    "address6": i.get("address6"),
+                    "netmask6": i.get("netmask6"),
+                    "gateway6": i.get("gateway6"),
+                    "mtu": i.get("mtu"),
+                    "bridge_ports": i.get("bridge_ports"),
+                    "slaves": i.get("slaves"),
+                    "bond_mode": i.get("bond_mode"),
+                    "vlan_id": i.get("vlan-id"),
+                    "active": bool(i.get("active")),
+                    "autostart": bool(i.get("autostart")),
+                    "comments": (i.get("comments") or "").replace("\n", " ").strip(),
+                }
+                for i in network
+            ],
+        }
+
+    return cache.get(f"inventory2/{node}", CACHE_TTL["inventory"], fetch)
+
+
+def run(args: argparse.Namespace) -> int:
+    sections = {s.strip() for s in args.sections.split(",") if s.strip()}
+    if not args.no_cert_check:
+        verify = True
+    else:
+        verify = False
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+    if resolve_secret_option is not None:
+        password = resolve_secret_option(args, "password").reveal()
+    else:
+        password = args.password
+
+    started = time.monotonic()
+    api = ProxmoxApi(args.address, args.port, args.user, password, args.timeout, verify)
+    cache = Cache(args.hostname or args.address)
+    errors: list[str] = []
+
+    def safe(what: str, fn: Callable[[], Any], default: Any) -> Any:
+        try:
+            return fn()
+        except (ApiError, requests.RequestException, ValueError, KeyError) as exc:
+            if args.debug:
+                raise
+            errors.append(f"{what}: {exc}")
+            return default
+
+    try:
+        resources = api.get("/cluster/resources")
+        nodes = sorted(r["node"] for r in resources if r.get("type") == "node")
+        online = {r["node"] for r in resources if r.get("type") == "node" and r.get("status") == "online"}
+        guests = [r for r in resources if r.get("type") in ("qemu", "lxc")]
+
+        for node in nodes:
+            node_guests = [g for g in guests if g["node"] == node]
+            sys.stdout.write(f"<<<<{node_piggyback_host(args.hostname or args.address, node, nodes)}>>>>\n")
+
+            if "guests" in sections:
+                write_section(
+                    "proxmoxve_plus_guests",
+                    {
+                        "node": node,
+                        "guests": [
+                            {
+                                "item": guest_item(g, args.display_mode),
+                                "vmid": g["vmid"],
+                                "name": g.get("name"),
+                                "type": g["type"],
+                                "status": g.get("status", "unknown"),
+                                "lock": g.get("lock"),
+                            }
+                            for g in node_guests
+                            if args.templates or not g.get("template")
+                        ],
+                    },
+                )
+
+            if node not in online:
+                errors.append(f"node {node} is not online: disks, snapshots and inventory skipped")
+                sys.stdout.write("<<<<>>>>\n")
+                continue
+
+            if "disks" in sections:
+                disks = safe(f"disks of {node}", lambda: collect_disks(api, cache, node), None)
+                if disks is not None:
+                    write_section("proxmoxve_plus_disks", disks)
+
+            if "snapshots" in sections:
+                snaps = safe(
+                    f"snapshots of {node}",
+                    lambda: collect_snapshots(api, cache, [g for g in node_guests if not g.get("template")]),
+                    None,
+                )
+                if snaps is not None:
+                    write_section("proxmoxve_plus_snapshots", {"node": node, "guests": snaps})
+
+            if "inventory" in sections:
+                inv = safe(f"inventory of {node}", lambda: collect_inventory(api, cache, node), None)
+                if inv is not None:
+                    write_section("proxmoxve_plus_node", inv)
+
+            sys.stdout.write("<<<<>>>>\n")
+
+        shared_storages: dict[str, bool] = {}
+        for r in resources:
+            if r.get("type") == "storage" and r.get("storage"):
+                shared_storages[r["storage"]] = shared_storages.get(r["storage"], False) or bool(r.get("shared"))
+
+        for g in guests:
+            if g.get("template") or not g.get("name") or g["node"] not in online:
+                continue
+            blocks: list[tuple[str, Any]] = []
+
+            if "guest_agent" in sections and g["type"] == "qemu":
+                if g.get("status") == "running":
+                    info = safe(f"guest agent of {g['vmid']}", lambda g=g: collect_guest_agent(api, cache, g), None)
+                else:
+                    info = {"configured": None, "running": False, "version": None, "error": None}
+                if info is not None:
+                    blocks.append(("proxmoxve_plus_guest_agent", {"vm_status": g.get("status"), **info}))
+
+            if "guest_config" in sections:
+                conf = safe(
+                    f"config of {g['vmid']}",
+                    lambda g=g: normalize_config(g, get_config(api, cache, g), shared_storages),
+                    None,
+                )
+                if conf is not None:
+                    blocks.append(("proxmoxve_plus_guest_config", conf))
+
+            if blocks:
+                sys.stdout.write(f"<<<<{g['name']}>>>>\n")
+                for name, content in blocks:
+                    write_section(name, content)
+                sys.stdout.write("<<<<>>>>\n")
+
+        cache.prune(max(CACHE_TTL.values()) * 4)
+    finally:
+        if cache_error := cache.save():
+            errors.append(cache_error)
+        api.close()
+
+    sys.stdout.write("<<<<>>>>\n")
+    write_section(
+        "proxmoxve_plus_agent",
+        {
+            "api_calls": api.calls,
+            "cache_hits": cache.hits,
+            "cache_misses": cache.misses,
+            "duration": round(time.monotonic() - started, 3),
+            "errors": errors,
+        },
+    )
+    return 0
+
+
+def main() -> int:
+    args = parse_arguments(sys.argv[1:])
+    try:
+        return run(args)
+    except Exception as exc:
+        if args.debug:
+            raise
+        sys.stderr.write(f"{type(exc).__name__}: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

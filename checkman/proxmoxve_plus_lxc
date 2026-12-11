@@ -1,0 +1,20 @@
+title: Proxmox VE Plus: LXC state
+agents: proxmoxve_plus
+catalog: app/proxmox
+license: GPLv2
+distribution: local
+description:
+ Shows the state of each LXC container as a service on the host of the
+ Proxmox VE node it runs on (similar to the VMware vSphere integration).
+ Data comes from the API call /cluster/resources of the special agent
+ "Proxmox VE Plus".
+
+ By default the service is OK if the container is running, WARN if it is stopped
+ and CRIT for any other state. This can be changed with the rule
+ "Proxmox VE Plus: VM/LXC state".
+
+item:
+ The container ID or the short upper-cased container name, depending on the special agent rule.
+
+discovery:
+ One service is created for each container (templates only if enabled in the rule).

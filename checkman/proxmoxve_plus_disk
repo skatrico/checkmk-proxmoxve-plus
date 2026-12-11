@@ -1,0 +1,22 @@
+title: Proxmox VE Plus: SMART state of physical disks
+agents: proxmoxve_plus
+catalog: app/proxmox
+license: GPLv2
+distribution: local
+description:
+ Monitors the SMART health of the physical disks of a Proxmox VE node, as
+ reported by the API call /nodes/{node}/disks/list (Proxmox runs smartctl).
+
+ PASSED (ATA/NVMe) and OK (SCSI/SAS) are OK. If Proxmox cannot read SMART
+ (UNKNOWN) or SMART is disabled the service is UNKNOWN by default. Any other
+ value is CRIT by default. Both states can be changed with the rule
+ "Proxmox VE Plus: disk SMART state".
+
+ The data is cached by the special agent (30 minutes by default) because
+ the API call runs smartctl on the node.
+
+item:
+ The serial number of the disk (the device path if there is no serial number).
+
+discovery:
+ One service is created for each physical disk.

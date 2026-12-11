@@ -1,0 +1,22 @@
+title: Proxmox VE Plus: VM configuration
+agents: proxmoxve_plus
+catalog: app/proxmox
+license: GPLv2
+distribution: local
+description:
+ Shows the configuration of a QEMU VM as reported by Proxmox VE: vCPUs,
+ memory, disks (storage and size) and network interfaces (bridge, VLAN, MAC).
+ The data is piggybacked to the host named like the VM in Proxmox, the same
+ host the built-in "Proxmox VE" integration uses. The same data is added to
+ the HW/SW inventory (software > applications > proxmox_ve), so configuration
+ changes are kept in the inventory history.
+
+ By default the service is always OK. With the rule
+ "Proxmox VE Plus: VM/LXC configuration" a state can be set for: start at
+ boot disabled, HA managed VM with disks on local storage, network link
+ down and QEMU guest agent disabled.
+
+ The configuration is cached by the special agent (30 minutes by default).
+
+discovery:
+ One service is created per VM.

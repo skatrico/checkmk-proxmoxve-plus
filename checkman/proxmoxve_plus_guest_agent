@@ -1,0 +1,17 @@
+title: Proxmox VE Plus: QEMU guest agent
+agents: proxmoxve_plus
+catalog: app/proxmox
+license: GPLv2
+distribution: local
+description:
+ Monitors the QEMU guest agent of a VM. The data is piggybacked to the host
+ named like the VM in Proxmox, the same host the built-in "Proxmox VE"
+ integration uses.
+
+ OK if the agent answers (the version is shown) or if the VM is not running.
+ WARN by default if the agent is enabled in the VM options but does not
+ answer, OK by default if it is not enabled. Both states can be changed with
+ the rule "Proxmox VE Plus: QEMU guest agent".
+
+discovery:
+ One service is created per VM.

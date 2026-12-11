@@ -1,0 +1,18 @@
+title: Proxmox VE Plus: special agent state
+agents: proxmoxve_plus
+catalog: app/proxmox
+license: GPLv2
+distribution: local
+description:
+ Shows the state of the "Proxmox VE Plus" special agent itself.
+
+ WARN if a part of the data could not be collected (e.g. a node is offline,
+ a permission is missing or the cache could not be written); the details list
+ every error. A complete failure of the agent (e.g. wrong login) is reported
+ by the "Check_MK" service of the host, as for any special agent.
+
+ Also shows the number of Proxmox API calls of the last run, how much data
+ came from the cache and how long the agent took.
+
+discovery:
+ One service is created on the host the special agent runs on.

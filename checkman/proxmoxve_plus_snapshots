@@ -1,0 +1,14 @@
+title: Proxmox VE Plus: Snapshot summary
+agents: proxmoxve_plus
+catalog: app/proxmox
+license: GPLv2
+distribution: local
+description:
+ Shows how many VMs and LXC containers of a Proxmox VE node have snapshots,
+ how many snapshots exist in total and, in the details, the number of
+ snapshots and the date of the latest one for each guest.
+ The service is always OK. The age of the snapshots is monitored per guest
+ by the built-in "Proxmox VE" integration.
+
+discovery:
+ One service is created per node.
