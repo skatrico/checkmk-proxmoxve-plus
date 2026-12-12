@@ -4,19 +4,34 @@ catalog: app/proxmox
 license: GPLv2
 distribution: local
 description:
- Monitors the SMART health of the physical disks of a Proxmox VE node, as
- reported by the API call /nodes/{node}/disks/list (Proxmox runs smartctl).
+ Monitors the SMART state of the physical disks of a Proxmox VE node, as
+ reported by the Proxmox API (disks/list and disks/smart, Proxmox runs
+ smartctl). No Checkmk agent is needed on the node.
 
  PASSED (ATA/NVMe) and OK (SCSI/SAS) are OK. If Proxmox cannot read SMART
  (UNKNOWN) or SMART is disabled the service is UNKNOWN by default. Any other
- value is CRIT by default. Both states can be changed with the rule
+ value is CRIT by default.
+
+ Like the built-in Checkmk SMART plugin, the error counters are compared with
+ their values at service discovery and the service goes CRIT by default if one
+ of them increases: reallocated sectors, spin retries, end-to-end errors,
+ uncorrectable errors, reallocated events, pending sectors and CRC errors (ATA),
+ critical warning and media errors (NVMe), grown defects (SAS). Run a service
+ discovery to accept the current values. An ATA attribute that is failing now
+ is CRIT, one that failed in the past is WARN. For NVMe the service is CRIT if
+ the available spare drops below the threshold reported by the disk.
+
+ The details also show powered on time, power cycles, command timeouts,
+ temperature, percentage used, data units read/written and other values when
+ the disk reports them. All states can be changed with the rule
  "Proxmox VE Plus: disk SMART state".
 
  The data is cached by the special agent (30 minutes by default) because
- the API call runs smartctl on the node.
+ the API calls run smartctl on the node.
 
 item:
  The serial number of the disk (the device path if there is no serial number).
 
 discovery:
- One service is created for each physical disk.
+ One service is created for each physical disk. The current values of the
+ error counters are stored as reference.

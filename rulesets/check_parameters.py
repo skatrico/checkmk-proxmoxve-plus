@@ -48,6 +48,13 @@ def _form_disk_smart() -> Dictionary:
                 "State when Proxmox cannot read SMART (UNKNOWN) or SMART is disabled",
                 ServiceState.UNKNOWN,
             ),
+            "counter_increase": _state(
+                "Error counter increased",
+                "State when an error counter (reallocated/pending sectors, CRC, uncorrectable, "
+                "media errors, critical warning, grown defects...) is higher than at service discovery. "
+                "Run a service discovery to accept the current values.",
+                ServiceState.CRIT,
+            ),
         },
     )
 

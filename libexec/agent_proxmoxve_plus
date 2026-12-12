@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import requests
 import urllib3
@@ -301,20 +302,54 @@ def write_section(name: str, content: Any) -> None:
     sys.stdout.write(f"<<<{name}:sep(0)>>>\n{json.dumps(content)}\n")
 
 
-def collect_disks(api: ProxmoxApi, cache: Cache, node: str) -> list[dict[str, Any]]:
-    disks = cache.get(f"disks/{node}", CACHE_TTL["disks"], lambda: api.get(f"/nodes/{node}/disks/list"))
-    return [
-        {
-            "devpath": d.get("devpath"),
-            "serial": d.get("serial") or d.get("devpath"),
-            "model": d.get("model"),
-            "type": d.get("type", "unknown"),
-            "size": d.get("size"),
-            "health": d.get("health", "UNKNOWN"),
-            "wearout": d.get("wearout"),
+def collect_smart(api: ProxmoxApi, cache: Cache, node: str, devpath: str) -> dict[str, Any] | None:
+    data = cache.get(
+        f"smart/{node}/{devpath}",
+        CACHE_TTL["disks"],
+        lambda: api.get(f"/nodes/{node}/disks/smart?disk={quote(devpath, safe='/')}") or {},
+    )
+    if data.get("type") == "ata":
+        return {
+            "type": "ata",
+            "attributes": [
+                {k: a.get(k) for k in ("id", "name", "normalized", "worst", "threshold", "fail", "raw")}
+                for a in data.get("attributes") or []
+            ],
         }
-        for d in disks or []
-    ]
+    if data.get("type") == "text" and data.get("text"):
+        values = {}
+        for line in data["text"].splitlines():
+            key, sep, value = line.partition(":")
+            if sep and key.strip() and value.strip():
+                values[key.strip()] = value.strip()
+        return {"type": "text", "values": values}
+    return None
+
+
+def collect_disks(api: ProxmoxApi, cache: Cache, node: str, errors: list[str]) -> list[dict[str, Any]]:
+    disks = cache.get(f"disks/{node}", CACHE_TTL["disks"], lambda: api.get(f"/nodes/{node}/disks/list"))
+    result = []
+    for d in disks or []:
+        devpath = d.get("devpath")
+        smart = None
+        if devpath:
+            try:
+                smart = collect_smart(api, cache, node, devpath)
+            except (ApiError, requests.RequestException, ValueError) as exc:
+                errors.append(f"SMART of {devpath} on {node}: {exc}")
+        result.append(
+            {
+                "devpath": devpath,
+                "serial": d.get("serial") or devpath,
+                "model": d.get("model"),
+                "type": d.get("type", "unknown"),
+                "size": d.get("size"),
+                "health": d.get("health", "UNKNOWN"),
+                "wearout": d.get("wearout"),
+                "smart": smart,
+            }
+        )
+    return result
 
 
 def collect_snapshots(api: ProxmoxApi, cache: Cache, guests: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -469,7 +504,7 @@ def run(args: argparse.Namespace) -> int:
                 continue
 
             if "disks" in sections:
-                disks = safe(f"disks of {node}", lambda: collect_disks(api, cache, node), None)
+                disks = safe(f"disks of {node}", lambda: collect_disks(api, cache, node, errors), None)
                 if disks is not None:
                     write_section("proxmoxve_plus_disks", disks)
 
